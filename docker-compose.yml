@@ -1,0 +1,307 @@
+name: open-streaming-pix-fraud
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  # ----------------------------------------------------------------------------
+  # 1. PostgreSQL OLTP (Core Bancário PIX com Logical Replication / WAL)
+  # ----------------------------------------------------------------------------
+  postgres-oltp:
+    image: postgres:16-alpine
+    container_name: pix-postgres-oltp
+    restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - wal_level=logical
+      - -c
+      - max_wal_senders=4
+      - -c
+      - max_replication_slots=4
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pix_oltp}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pix_oltp_dev_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-pix_bank}
+    ports:
+      - "${POSTGRES_HOST_PORT:-5434}:5432"
+    volumes:
+      - pix-postgres-data:/var/lib/postgresql/data
+      - ./docker/postgres/init-oltp.sql:/docker-entrypoint-initdb.d/01-init-oltp.sql:ro
+    networks:
+      - streaming-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pix_oltp} -d ${POSTGRES_DB:-pix_bank}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    logging: *default-logging
+
+  # ----------------------------------------------------------------------------
+  # 2. Redpanda (Kafka-compatible broker leve em C++, sem ZooKeeper)
+  # ----------------------------------------------------------------------------
+  redpanda:
+    image: redpandadata/redpanda:v24.2.10
+    container_name: pix-redpanda
+    restart: unless-stopped
+    command:
+      - redpanda
+      - start
+      - --kafka-addr
+      - internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr
+      - internal://redpanda:9092,external://localhost:19092
+      - --pandaproxy-addr
+      - internal://0.0.0.0:8082,external://0.0.0.0:18082
+      - --advertise-pandaproxy-addr
+      - internal://redpanda:8082,external://localhost:18082
+      - --schema-registry-addr
+      - internal://0.0.0.0:8081,external://0.0.0.0:18081
+      - --rpc-addr
+      - redpanda:33145
+      - --advertise-rpc-addr
+      - redpanda:33145
+      - --mode
+      - dev-container
+      - --smp
+      - "1"
+      - --memory
+      - 512M
+      - --default-log-level=warn
+    ports:
+      - "${REDPANDA_EXTERNAL_PORT:-19092}:19092"
+    volumes:
+      - pix-redpanda-data:/var/lib/redpanda/data
+    networks:
+      - streaming-net
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true'"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 20s
+    logging: *default-logging
+
+  # Redpanda Console: UI visual para tópicos CDC, alertas e consumer groups
+  redpanda-console:
+    image: redpandadata/console:v2.7.2
+    container_name: pix-redpanda-console
+    restart: unless-stopped
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    environment:
+      CONFIG_FILEPATH: /etc/redpanda/console-config.yaml
+    volumes:
+      - ./docker/redpanda/console-config.yaml:/etc/redpanda/console-config.yaml:ro
+    ports:
+      - "${REDPANDA_CONSOLE_PORT:-8085}:8080"
+    networks:
+      - streaming-net
+    logging: *default-logging
+
+  # ----------------------------------------------------------------------------
+  # 3. Debezium Kafka Connect (CDC Real lendo o WAL do PostgreSQL)
+  # ----------------------------------------------------------------------------
+  debezium:
+    image: quay.io/debezium/connect:2.7.3.Final
+    container_name: pix-debezium
+    restart: unless-stopped
+    depends_on:
+      postgres-oltp:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
+    environment:
+      BOOTSTRAP_SERVERS: redpanda:9092
+      GROUP_ID: pix-cdc-connect
+      CONFIG_STORAGE_TOPIC: _debezium_configs
+      OFFSET_STORAGE_TOPIC: _debezium_offsets
+      STATUS_STORAGE_TOPIC: _debezium_statuses
+      CONFIG_STORAGE_REPLICATION_FACTOR: "1"
+      OFFSET_STORAGE_REPLICATION_FACTOR: "1"
+      STATUS_STORAGE_REPLICATION_FACTOR: "1"
+      KEY_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter
+      CONNECT_KEY_CONVERTER_SCHEMAS_ENABLE: "false"
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "false"
+      HEAP_OPTS: "-Xms256m -Xmx512m"
+    ports:
+      - "${DEBEZIUM_PORT:-8083}:8083"
+    networks:
+      - streaming-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8083/connectors >/dev/null || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+    logging: *default-logging
+
+  # Registra automaticamente o conector Debezium PostgreSQL -> Redpanda
+  debezium-init:
+    image: curlimages/curl:8.10.1
+    container_name: pix-debezium-init
+    depends_on:
+      debezium:
+        condition: service_healthy
+    volumes:
+      - ./docker/debezium/pix-connector.json:/config/pix-connector.json:ro
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        STATUS=$$(curl -s -o /dev/null -w "%{http_code}" http://debezium:8083/connectors/pix-postgres-cdc)
+        if [ "$$STATUS" = "200" ]; then
+          echo "Conector Debezium pix-postgres-cdc já registrado."
+        else
+          curl -sf -X POST http://debezium:8083/connectors \
+            -H "Content-Type: application/json" \
+            -d @/config/pix-connector.json
+          echo ""
+          echo "Conector Debezium pix-postgres-cdc registrado com sucesso!"
+        fi
+    networks:
+      - streaming-net
+    logging: *default-logging
+
+  # ----------------------------------------------------------------------------
+  # 4. ClickHouse OLAP (Armazenamento colunar sub-segundo + Materialized View)
+  # ----------------------------------------------------------------------------
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    container_name: pix-clickhouse
+    restart: unless-stopped
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-pix}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-pix_analytics}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-pix_clickhouse_dev_pass}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+    ports:
+      - "${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+    volumes:
+      - pix-clickhouse-data:/var/lib/clickhouse
+      - ./docker/clickhouse/init-clickhouse.sql:/docker-entrypoint-initdb.d/01-init-clickhouse.sql:ro
+    networks:
+      - streaming-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://127.0.0.1:8123/ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 20s
+    logging: *default-logging
+
+  # ----------------------------------------------------------------------------
+  # 5. Simulador Transacional PIX (escreve continuamente no PostgreSQL OLTP)
+  # ----------------------------------------------------------------------------
+  pix-generator:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: open-streaming-pix-fraud:latest
+    container_name: pix-generator
+    restart: unless-stopped
+    command: ["python", "-m", "streaming.generator"]
+    depends_on:
+      postgres-oltp:
+        condition: service_healthy
+      debezium-init:
+        condition: service_completed_successfully
+    environment:
+      POSTGRES_HOST: postgres-oltp
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-pix_oltp}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pix_oltp_dev_pass}
+      POSTGRES_DB: ${POSTGRES_DB:-pix_bank}
+      PIX_EVENTS_PER_SEC: ${PIX_EVENTS_PER_SEC:-2.5}
+      PIX_FRAUD_RATE: ${PIX_FRAUD_RATE:-0.14}
+    volumes:
+      - ./streaming:/app/streaming
+    networks:
+      - streaming-net
+    logging: *default-logging
+
+  # ----------------------------------------------------------------------------
+  # 6. Motor Stateful de Fraude em Streaming (Redpanda CDC -> Alerts + ClickHouse)
+  # ----------------------------------------------------------------------------
+  stream-processor:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: open-streaming-pix-fraud:latest
+    container_name: pix-stream-processor
+    restart: unless-stopped
+    command: ["python", "-m", "streaming.processor"]
+    depends_on:
+      debezium-init:
+        condition: service_completed_successfully
+      clickhouse:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      CDC_TOPIC: ${CDC_TOPIC:-pix.public.pix_transactions}
+      ALERTS_TOPIC: ${ALERTS_TOPIC:-pix.fraud.alerts}
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: 8123
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-pix}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-pix_analytics}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-pix_clickhouse_dev_pass}
+      FRAUD_HIGH_AMOUNT_BRL: ${FRAUD_HIGH_AMOUNT_BRL:-15000.0}
+      FRAUD_VELOCITY_WINDOW_SEC: ${FRAUD_VELOCITY_WINDOW_SEC:-60}
+      FRAUD_VELOCITY_MAX_TX: ${FRAUD_VELOCITY_MAX_TX:-4}
+      FRAUD_GEO_JUMP_WINDOW_SEC: ${FRAUD_GEO_JUMP_WINDOW_SEC:-300}
+    volumes:
+      - ./streaming:/app/streaming
+    networks:
+      - streaming-net
+    logging: *default-logging
+
+  # ----------------------------------------------------------------------------
+  # 7. Grafana: Dashboard Real-Time auto-provisionado sobre ClickHouse
+  # ----------------------------------------------------------------------------
+  grafana:
+    image: grafana/grafana:11.2.0
+    container_name: pix-grafana
+    restart: unless-stopped
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-grafana_dev_pass}
+      GF_INSTALL_PLUGINS: grafana-clickhouse-datasource
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/pix-fraud-realtime.json
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-pix_analytics}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-pix_clickhouse_dev_pass}
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-pix}
+    ports:
+      - "${GRAFANA_PORT:-3002}:3000"
+    volumes:
+      - pix-grafana-data:/var/lib/grafana
+      - ./docker/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./docker/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    networks:
+      - streaming-net
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:3000/api/health >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 15
+      start_period: 40s
+    logging: *default-logging
+
+networks:
+  streaming-net:
+    driver: bridge
+
+volumes:
+  pix-postgres-data:
+  pix-redpanda-data:
+  pix-clickhouse-data:
+  pix-grafana-data:

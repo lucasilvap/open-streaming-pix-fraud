@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "open-streaming-pix-fraud"
+version = "0.1.0"
+description = "Pipeline de Streaming em Tempo Real + CDC Real (WAL) para Detecção de Fraude PIX com PostgreSQL, Debezium, Redpanda, ClickHouse e Grafana."
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "confluent-kafka>=2.6.0,<3.0.0",
+    "clickhouse-connect>=0.8.6,<0.9.0",
+    "psycopg2-binary>=2.9.9",
+    "faker>=33.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["streaming*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "BLE"]

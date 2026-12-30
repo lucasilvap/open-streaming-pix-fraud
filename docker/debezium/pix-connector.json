@@ -1,0 +1,24 @@
+{
+  "name": "pix-postgres-cdc",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "tasks.max": "1",
+    "database.hostname": "postgres-oltp",
+    "database.port": "5432",
+    "database.user": "pix_oltp",
+    "database.password": "pix_oltp_dev_pass",
+    "database.dbname": "pix_bank",
+    "topic.prefix": "pix",
+    "plugin.name": "pgoutput",
+    "slot.name": "pix_debezium_slot",
+    "publication.autocreate.mode": "filtered",
+    "table.include.list": "public.pix_transactions",
+    "tombstones.on.delete": "false",
+    "decimal.handling.mode": "double",
+    "time.precision.mode": "adaptive_time_microseconds",
+    "key.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "key.converter.schemas.enable": "false",
+    "value.converter": "org.apache.kafka.connect.json.JsonConverter",
+    "value.converter.schemas.enable": "false"
+  }
+}
